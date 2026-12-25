@@ -2,3 +2,8 @@ module CCells {
   header "cells.h"
   export *
 }
+
+module CReturnLayout {
+  header "return-layout.h"
+  export *
+}

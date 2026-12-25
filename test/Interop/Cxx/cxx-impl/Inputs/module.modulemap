@@ -82,3 +82,8 @@ module Virtual {
   header "virtual.h"
   requires cplusplus
 }
+
+module ReturnLayout {
+  header "return-layout.h"
+  requires cplusplus
+}

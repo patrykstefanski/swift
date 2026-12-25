@@ -2686,6 +2686,41 @@ Signature Signature::forAsyncEntry(IRGenModule &IGM, CanSILFunctionType fnType,
   return expansion.getSignature();
 }
 
+/// Whether a value of the given size is a single scalar with no padding, so
+/// that it can be coerced to its type in a C calling convention directly.
+static bool isScalarOfWholeValue(IRGenModule &IGM, llvm::Type *type,
+                                 Size valueSize) {
+  return !isa<llvm::StructType>(type) &&
+         IGM.DataLayout.getTypeStoreSize(type) == valueSize.getValue();
+}
+
+/// Allocate a buffer to coerce between the storage type of a value and the type
+/// in which a function with a C calling convention returns it directly. Also
+/// returns the address of the latter in the buffer.
+static std::pair<StackAddress, Address> allocateForDirectForeignReturn(
+    IRGenFunction &IGF, llvm::Type *storageType, llvm::Type *abiType,
+    const clang::CodeGen::ABIArgInfo &returnInfo, const llvm::Twine &basename) {
+  // The ABI type may cover only the end of the value. On x86-64 the first eight
+  // bytes are not returned if they are padding, e.g. an empty C++ field.
+  Size offset(returnInfo.isDirect() ? returnInfo.getDirectOffset() : 0);
+  auto *coercedType = abiType;
+  if (!offset.isZero()) {
+    coercedType = llvm::StructType::get(
+        llvm::ArrayType::get(IGF.IGM.Int8Ty, offset.getValue()), abiType);
+    assert(
+        IGF.IGM.DataLayout.getStructLayout(cast<llvm::StructType>(coercedType))
+                ->getElementOffset(1) == offset.getValue() &&
+        "ABI type is not aligned at its offset");
+  }
+
+  auto temporary = allocateForCoercion(IGF, storageType, coercedType, basename);
+  auto address =
+      IGF.Builder.CreateElementBitCast(temporary.getAddress(), coercedType);
+  if (!offset.isZero())
+    address = IGF.Builder.CreateStructGEP(address, 1, offset);
+  return {temporary, address};
+}
+
 void irgen::extractScalarResults(IRGenFunction &IGF, llvm::Type *bodyType,
                                  llvm::Value *call, Explosion &out) {
   assert(!bodyType->isVoidTy() && "Unexpected void result type!");
@@ -3185,6 +3220,46 @@ public:
     }
     super::setArgs(adjusted, isOutlined, witnessMetadata);
   }
+
+  /// Emit the direct result of a call to a function with a C calling
+  /// convention.
+  void emitDirectForeignResult(llvm::Value *result,
+                               const FixedTypeInfo &resultTI, Explosion &out) {
+    auto &IGM = IGF.IGM;
+    auto *abiType = result->getType();
+    auto valueSize = resultTI.getFixedSize();
+    if (convertDirectToIndirectReturn) {
+      // Don't leave a copy of a sensitive value in a temporary if possible.
+      if (IGM.DataLayout.getTypeAllocSize(abiType) == valueSize.getValue()) {
+        IGF.Builder.CreateStore(result, IGF.Builder.CreateElementBitCast(
+                                            indirectReturnAddress, abiType));
+        return;
+      }
+    } else {
+      auto *bodyType = resultTI.getSchema().getScalarResultType(IGM);
+      if (abiType == bodyType ||
+          isScalarOfWholeValue(IGM, bodyType, valueSize)) {
+        extractScalarResults(IGF, bodyType, result, out);
+        return;
+      }
+    }
+
+    // Otherwise, store the ABI type and load the value with its own layout, the
+    // reverse of what emitScalarReturn does.
+    auto [temporary, abiAddress] = allocateForDirectForeignReturn(
+        IGF, resultTI.getStorageType(), abiType,
+        getCallee().getForeignInfo().ClangInfo->getReturnInfo(),
+        "coerced-result");
+    IGF.Builder.CreateStore(result, abiAddress);
+    auto address = IGF.Builder.CreateElementBitCast(temporary.getAddress(),
+                                                    resultTI.getStorageType());
+    if (convertDirectToIndirectReturn)
+      IGF.Builder.CreateMemCpy(indirectReturnAddress, address, valueSize);
+    else
+      cast<LoadableTypeInfo>(resultTI).loadAsTake(IGF, address, out);
+    IGF.emitDeallocateStaticAlloca(temporary);
+  }
+
   void emitCallToUnmappedExplosion(llvm::CallBase *call,
                                    Explosion &out) override {
     SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
@@ -3243,22 +3318,25 @@ public:
     if (result->getType()->isVoidTy())
       return;
 
-    // For ABI reasons the result type of the call might not actually match the
-    // expected result type.
-    //
-    // This can happen when calling C functions, or class method dispatch thunks
-    // for methods that have covariant ABI-compatible overrides.
     auto expectedNativeResultType = nativeSchema.getExpandedType(IGF.IGM);
     // If the expected result type is void, bail.
     if (expectedNativeResultType->isVoidTy())
       return;
+    if (origFnType->getLanguage() == SILFunctionLanguage::C) {
+      emitDirectForeignResult(
+          result, cast<FixedTypeInfo>(IGF.IGM.getTypeInfo(resultType)), out);
+      return;
+    }
+    assert(!convertDirectToIndirectReturn && "only for C functions");
+
+    // For ABI reasons the result type of the call might not actually match the
+    // expected result type.
+    //
+    // This can happen when calling class method dispatch thunks for methods
+    // that have covariant ABI-compatible overrides.
     if (result->getType() != expectedNativeResultType) {
       result =
           IGF.coerceValue(result, expectedNativeResultType, IGF.IGM.DataLayout);
-    }
-    if (convertDirectToIndirectReturn) {
-      IGF.Builder.CreateStore(result, indirectReturnAddress);
-      return;
     }
 
     // Gather the values.
@@ -6455,10 +6533,10 @@ Explosion IRGenFunction::coerceValueTo(SILType fromTy, Explosion &from,
   return result;
 }
 
-void IRGenFunction::emitScalarReturn(SILType returnResultType,
-                                     SILType funcResultType, Explosion &result,
-                                     bool isSwiftCCReturn, bool isOutlined,
-                                     bool mayPeepholeLoad, SILType errorType) {
+void IRGenFunction::emitScalarReturn(
+    SILType returnResultType, SILType funcResultType, Explosion &result,
+    bool isSwiftCCReturn, bool isOutlined, bool mayPeepholeLoad,
+    SILType errorType, const clang::CodeGen::CGFunctionInfo *foreignInfo) {
   bool mayReturnErrorDirectly = false;
   if (errorType) {
     auto &errorTI = IGM.getTypeInfo(errorType);
@@ -6542,31 +6620,44 @@ void IRGenFunction::emitScalarReturn(SILType returnResultType,
   // Otherwise we potentially need to coerce the type. We don't need to go
   // through the mapping to the native calling convention.
   auto *ABIType = CurFn->getReturnType();
+  auto &resultTI = cast<LoadableTypeInfo>(IGM.getTypeInfo(returnResultType));
   if (result.size() == 1) {
-    auto *returned = result.claimNext();
-    if (ABIType != returned->getType())
-      returned = coerceValue(returned, ABIType, IGM.DataLayout);
-
-    Builder.CreateRet(returned);
-    return;
+    // A scalar that spans the whole value can be coerced directly.
+    auto *returnedTy = result.getAll().front()->getType();
+    if (ABIType == returnedTy ||
+        isScalarOfWholeValue(IGM, returnedTy, resultTI.getFixedSize())) {
+      auto *returned = result.claimNext();
+      if (ABIType != returnedTy)
+        returned = coerceValue(returned, ABIType, IGM.DataLayout);
+      Builder.CreateRet(returned);
+      return;
+    }
+  } else {
+    auto *bodyType = resultTI.getSchema().getScalarResultType(IGM);
+    if (ABIType == bodyType) {
+      // Multiple return values are returned as a struct.
+      llvm::Value *resultAgg = llvm::UndefValue::get(bodyType);
+      for (unsigned i = 0, e = result.size(); i != e; ++i)
+        resultAgg = Builder.CreateInsertValue(resultAgg, result.claimNext(), i);
+      Builder.CreateRet(resultAgg);
+      return;
+    }
   }
 
-  auto &resultTI = IGM.getTypeInfo(returnResultType);
-  auto schema = resultTI.getSchema();
-  auto *bodyType = schema.getScalarResultType(IGM);
-
-  // Multiple return values are returned as a struct.
-  assert(cast<llvm::StructType>(bodyType)->getNumElements() == result.size());
-  llvm::Value *resultAgg = llvm::UndefValue::get(bodyType);
-  for (unsigned i = 0, e = result.size(); i != e; ++i) {
-    llvm::Value *elt = result.claimNext();
-    resultAgg = Builder.CreateInsertValue(resultAgg, elt, i);
-  }
-
-  if (ABIType != bodyType)
-    resultAgg = coerceValue(resultAgg, ABIType, IGM.DataLayout);
-
-  Builder.CreateRet(resultAgg);
+  // Otherwise, store the value with its own layout and load the ABI type. The
+  // scalars of the explosion are not necessarily at their natural offsets,
+  // e.g. for packed or overaligned fields, opaque storage of odd sizes or a
+  // lone field after an empty base.
+  auto [temporary, abiAddress] = allocateForDirectForeignReturn(
+      *this, resultTI.getStorageType(), ABIType, foreignInfo->getReturnInfo(),
+      "coerced-return");
+  resultTI.initialize(*this, result,
+                      Builder.CreateElementBitCast(temporary.getAddress(),
+                                                   resultTI.getStorageType()),
+                      isOutlined);
+  auto *returned = Builder.CreateLoad(abiAddress);
+  emitDeallocateStaticAlloca(temporary);
+  Builder.CreateRet(returned);
 }
 
 /// Modify the given variable to hold a pointer whose type is the

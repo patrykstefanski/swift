@@ -39,6 +39,9 @@ namespace llvm {
 
 namespace clang {
   class FunctionDecl;
+  namespace CodeGen {
+  class CGFunctionInfo;
+  }
 }
 
 namespace swift {
@@ -115,10 +118,11 @@ public:
   //-------------------------------------------
 public:
   Explosion collectParameters();
-  void emitScalarReturn(SILType returnResultType, SILType funcResultType,
-                        Explosion &scalars, bool isSwiftCCReturn,
-                        bool isOutlined, bool mayPeepholeLoad,
-                        SILType errorType);
+  void
+  emitScalarReturn(SILType returnResultType, SILType funcResultType,
+                   Explosion &scalars, bool isSwiftCCReturn, bool isOutlined,
+                   bool mayPeepholeLoad, SILType errorType,
+                   const clang::CodeGen::CGFunctionInfo *foreignInfo = nullptr);
   void emitScalarReturn(llvm::Type *resultTy, Explosion &scalars);
   
   void emitBBForReturn();

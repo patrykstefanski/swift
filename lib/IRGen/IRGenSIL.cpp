@@ -4964,7 +4964,8 @@ static void emitReturnInst(IRGenSILFunction &IGF,
     assert(swiftCCReturn ||
            funcLang == SILFunctionLanguage::C && "Need to handle all cases");
     IGF.emitScalarReturn(resultTy, funcResultType, result, swiftCCReturn,
-                         /*isOutlined=*/false, mayPeepholeLoad, funcErrorType);
+                         /*isOutlined=*/false, mayPeepholeLoad, funcErrorType,
+                         IGF.IGM.getForeignFunctionInfo(fnType).ClangInfo);
   }
 }
 
